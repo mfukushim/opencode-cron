@@ -35,6 +35,50 @@ let db: Database | null = null;
 
 // Track active Croner job instances per agent
 const activeCronJobs = new Map<string, Map<string, Cron>>();
+const activeCronSessions = new Map<string, string>();
+
+type LogLevel = "debug" | "info" | "warn" | "error";
+type LogDetails = Record<string, unknown>;
+
+function writeCronLog(
+  client: ReturnType<typeof createOpencodeClient>,
+  level: LogLevel,
+  message: string,
+  extra?: LogDetails
+): void {
+  void client.app.log({
+    body: {
+      service: "opencode-cron",
+      level,
+      message,
+      extra: {
+        timestamp: new Date().toISOString(),
+        ...extra,
+      },
+    },
+  }).catch(() => undefined);
+}
+
+function cronLog(client: ReturnType<typeof createOpencodeClient>, message: string, details?: LogDetails): void {
+  writeCronLog(client, "info", message, details);
+}
+
+function cronWarn(client: ReturnType<typeof createOpencodeClient>, message: string, details?: LogDetails): void {
+  writeCronLog(client, "warn", message, details);
+}
+
+function cronError(
+  client: ReturnType<typeof createOpencodeClient>,
+  message: string,
+  error: unknown,
+  details?: LogDetails
+): void {
+  writeCronLog(client, "error", message, {
+    ...details,
+    error: error instanceof Error ? error.message : String(error),
+    stack: error instanceof Error ? error.stack : undefined,
+  });
+}
 
 async function getDbFile(client: ReturnType<typeof createOpencodeClient>): Promise<string> {
   if (!dbFile) {
@@ -50,7 +94,7 @@ async function getDatabase(client: ReturnType<typeof createOpencodeClient>): Pro
     db = new Database(file);
     
     // Enable WAL mode for better concurrency
-    db.run("PRAGMA journal_mode = WAL");
+    // db.run("PRAGMA journal_mode = WAL");
     
     // Create the cron_jobs table (with timezone column)
     db.exec(`
@@ -315,13 +359,17 @@ async function startCronWatch(
   agent_name: string,
   sessionId: string
 ): Promise<void> {
-  // Don't start multiple watches for the same agent_name
+  cronLog(client, "start watch requested", { agent_name, sessionId });
+
+  // If the watcher already exists, reconcile DB state into the active Croner jobs.
   if (activeCronJobs.has(agent_name)) {
+    await syncActiveCronJobs(client, agent_name, sessionId);
     return;
   }
 
   const agentJobs = new Map<string, Cron>();
   activeCronJobs.set(agent_name, agentJobs);
+  activeCronSessions.set(agent_name, sessionId);
 
   // Get all enabled jobs for this agent_name
   const jobs = await getEnabledJobs(client, agent_name);
@@ -333,11 +381,96 @@ async function startCronWatch(
         agentJobs.set(job.name, cronJob);
       }
     } catch (error) {
-      console.error(`[Cron] Failed to create job "${job.name}" for agent_name "${agent_name}":`, error);
+      cronError(client, "failed to create job while starting watch", error, { agent_name, jobName: job.name });
     }
   }
 
+  cronLog(client, "watch started", { agent_name, dbEnabledJobs: jobs.length, activeJobs: agentJobs.size });
+}
 
+/**
+ * Reconcile enabled database jobs with Croner instances for an already-active watcher.
+ */
+async function syncActiveCronJobs(
+  client: ReturnType<typeof createOpencodeClient>,
+  agent_name: string,
+  sessionId: string
+): Promise<void> {
+  const agentJobs = activeCronJobs.get(agent_name);
+  if (!agentJobs) {
+    cronLog(client, "sync skipped because watcher is not active", { agent_name, sessionId });
+    return;
+  }
+
+  const activeSessionId = activeCronSessions.get(agent_name);
+  if (activeSessionId && activeSessionId !== sessionId) {
+    cronWarn(client, "watch session changed; rebuilding active jobs for new session", {
+      agent_name,
+      previousSessionId: activeSessionId,
+      sessionId,
+      activeJobs: agentJobs.size,
+    });
+
+    for (const [jobName, cronJob] of agentJobs.entries()) {
+      cronJob.stop();
+      cronLog(client, "stopped job for session rebuild", { agent_name, jobName });
+    }
+    agentJobs.clear();
+  }
+  activeCronSessions.set(agent_name, sessionId);
+
+  const enabledJobs = await getEnabledJobs(client, agent_name);
+  const enabledJobNames = new Set(enabledJobs.map((job) => job.name));
+  let created = 0;
+  let stopped = 0;
+
+  for (const [jobName, cronJob] of agentJobs.entries()) {
+    if (!enabledJobNames.has(jobName)) {
+      cronJob.stop();
+      agentJobs.delete(jobName);
+      stopped++;
+      cronLog(client, "stopped inactive job during sync", { agent_name, jobName });
+    }
+  }
+
+  for (const job of enabledJobs) {
+    if (agentJobs.has(job.name)) {
+      continue;
+    }
+
+    const cronJob = createCronerJob(client, sessionId, job);
+    if (cronJob) {
+      agentJobs.set(job.name, cronJob);
+      created++;
+    }
+  }
+
+  cronLog(client, "watch sync completed", {
+    agent_name,
+    sessionId,
+    dbEnabledJobs: enabledJobs.length,
+    activeJobs: agentJobs.size,
+    created,
+    stopped,
+  });
+}
+
+function stopActiveCronJob(
+  client: ReturnType<typeof createOpencodeClient>,
+  agent_name: string,
+  name: string
+): boolean {
+  const agentJobs = activeCronJobs.get(agent_name);
+  const cronJob = agentJobs?.get(name);
+  if (!agentJobs || !cronJob) {
+    cronLog(client, "no active job to stop", { agent_name, jobName: name });
+    return false;
+  }
+
+  cronJob.stop();
+  agentJobs.delete(name);
+  cronLog(client, "stopped active job", { agent_name, jobName: name, activeJobs: agentJobs.size });
+  return true;
 }
 
 /**
@@ -370,9 +503,19 @@ function createCronerJob(
       }
     );
 
+    const nextRun = cronJob.nextRun()?.toISOString() || null;
+    cronLog(client, "created Croner job", {
+      agent_name: job.agent_name,
+      jobName: job.name,
+      schedule: job.schedule,
+      timezone: job.timezone,
+      sessionId,
+      nextRun,
+    });
+
     return cronJob;
   } catch (error) {
-    console.error(`[Cron] Error creating Croner job "${job.name}":`, error);
+    cronError(client, "error creating Croner job", error, { agent_name: job.agent_name, jobName: job.name });
     return null;
   }
 }
@@ -381,28 +524,36 @@ function createCronerJob(
  * Stop the cron scheduler for a specific agent_name.
  * Stops all Croner job instances.
  */
-function stopCronWatch(agent_name: string): void {
+function stopCronWatch(client: ReturnType<typeof createOpencodeClient>, agent_name: string): void {
   const agentJobs = activeCronJobs.get(agent_name);
   if (agentJobs) {
     for (const [jobName, cronJob] of agentJobs.entries()) {
       cronJob.stop();
+      cronLog(client, "stopped job while stopping watch", { agent_name, jobName });
     }
     agentJobs.clear();
     activeCronJobs.delete(agent_name);
+    activeCronSessions.delete(agent_name);
+    cronLog(client, "watch stopped", { agent_name });
+  } else {
+    cronLog(client, "stop watch requested but watcher was not active", { agent_name });
   }
 }
 
 /**
  * Stop all cron watches.
  */
-function stopAllCronWatches(): void {
+function stopAllCronWatches(client: ReturnType<typeof createOpencodeClient>): void {
   for (const [agent_name, agentJobs] of activeCronJobs.entries()) {
     for (const [jobName, cronJob] of agentJobs.entries()) {
       cronJob.stop();
+      cronLog(client, "stopped job during global shutdown", { agent_name, jobName });
     }
     agentJobs.clear();
   }
   activeCronJobs.clear();
+  activeCronSessions.clear();
+  cronLog(client, "all watches stopped");
 }
 
 /**
@@ -423,21 +574,35 @@ async function executeCronJob(
   const executedAt = Date.now();
   
   try {
-
+    cronLog(client, "executing cron job", {
+      agent_name: job.agent_name,
+      jobName: job.name,
+      sessionId,
+      scheduledAt: executedAt,
+    });
     
     // Update last run time
     await updateLastRun(client, job.agent_name, job.name, executedAt);
-    
-    // Add history entry
-    await addHistoryEntry(client, job.name, executedAt, true);
-    
+
     // Inject the message into the session
     await injectCronMessage(client, sessionId, job);
+
+    // Add history entry only after injection and wake-up succeed
+    await addHistoryEntry(client, job.name, executedAt, true);
+    cronLog(client, "cron job executed successfully", {
+      agent_name: job.agent_name,
+      jobName: job.name,
+      sessionId,
+    });
     
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     await addHistoryEntry(client, job.name, executedAt, false, errorMessage);
-    console.error(`[Cron] Failed to execute job "${job.name}":`, error);
+    cronError(client, "failed to execute cron job", error, {
+      agent_name: job.agent_name,
+      jobName: job.name,
+      sessionId,
+    });
   }
 }
 
@@ -457,6 +622,12 @@ ${job.message}`;
 
   try {
     // Step 1: Inject the message with noReply: true
+    cronLog(client, "injecting cron message", {
+      agent_name: job.agent_name,
+      jobName: job.name,
+      sessionId,
+      noReply: true,
+    });
     await client.session.prompt({
       path: { id: sessionId },
       body: {
@@ -464,28 +635,54 @@ ${job.message}`;
         parts: [{ type: "text" as const, text: injectedText }],
       },
     });
+    cronLog(client, "cron message injected", { agent_name: job.agent_name, jobName: job.name, sessionId });
 
     // Step 2: Wake up the session
     try {
       const sessionApi = client.session as any;
       if (sessionApi.resume) {
+        cronLog(client, "waking session with resume", { agent_name: job.agent_name, jobName: job.name, sessionId });
         await sessionApi.resume({
           path: { id: sessionId },
           body: {},
         });
+        cronLog(client, "session resumed", { agent_name: job.agent_name, jobName: job.name, sessionId });
       } else {
+        cronLog(client, "resume API unavailable; waking session with visible prompt", {
+          agent_name: job.agent_name,
+          jobName: job.name,
+          sessionId,
+        });
         await client.session.prompt({
           path: { id: sessionId },
           body: {
             parts: [{ type: "text" as const, text: `Cron job "${job.name}" has triggered. Please review the message above and take appropriate action.` }],
           },
         });
+        cronLog(client, "session woken with visible prompt", { agent_name: job.agent_name, jobName: job.name, sessionId });
       }
     } catch (wakeError) {
-      console.warn(`[Cron] Failed to wake up session ${sessionId}:`, wakeError);
+      cronWarn(client, "primary wake-up failed; trying visible prompt fallback", {
+        agent_name: job.agent_name,
+        jobName: job.name,
+        sessionId,
+        error: wakeError instanceof Error ? wakeError.message : String(wakeError),
+      });
+
+      await client.session.prompt({
+        path: { id: sessionId },
+        body: {
+          parts: [{ type: "text" as const, text: `Cron job "${job.name}" has triggered. Please review the message above and take appropriate action.` }],
+        },
+      });
+      cronLog(client, "session woken with fallback prompt", { agent_name: job.agent_name, jobName: job.name, sessionId });
     }
   } catch (error) {
-    console.error(`[Cron] Failed to inject cron message:`, error);
+    cronError(client, "failed to inject cron message", error, {
+      agent_name: job.agent_name,
+      jobName: job.name,
+      sessionId,
+    });
     throw error;
   }
 }
@@ -512,7 +709,7 @@ const cronPlugin: Plugin = async (ctx) => {
       timezone: z.string().optional().describe("IANA timezone (e.g., 'America/Los_Angeles', 'America/New_York'). Uses system timezone if not specified."),
 
     },
-    async execute(args) {
+    async execute(args, toolCtx) {
       try {
         // Validate schedule format
         if (!isValidSchedule(args.schedule)) {
@@ -530,6 +727,17 @@ const cronPlugin: Plugin = async (ctx) => {
         }
         
         await createCronJob(client, args.agent_name, args.name, args.schedule, args.timezone ?? null, args.message);
+        cronLog(client, "created cron job in database", {
+          agent_name: args.agent_name,
+          jobName: args.name,
+          schedule: args.schedule,
+          timezone: args.timezone ?? null,
+          watcherActive: activeCronJobs.has(args.agent_name),
+        });
+
+        if (activeCronJobs.has(args.agent_name)) {
+          await syncActiveCronJobs(client, args.agent_name, toolCtx.sessionID);
+        }
         
         const tzInfo = args.timezone ? ` (timezone: ${args.timezone})` : "";
         return `Cron job "${args.name}" created successfully with schedule "${args.schedule}"${tzInfo} for agent_name "${args.agent_name}".`;
@@ -575,6 +783,8 @@ const cronPlugin: Plugin = async (ctx) => {
     async execute(args) {
       const deleted = await deleteCronJob(client, args.agent_name, args.name);
       if (deleted) {
+        stopActiveCronJob(client, args.agent_name, args.name);
+        cronLog(client, "deleted cron job from database", { agent_name: args.agent_name, jobName: args.name });
         return `Cron job "${args.name}" for agent_name "${args.agent_name}" deleted successfully.`;
       } else {
         return `Error: No job found with name "${args.name}" for agent_name "${args.agent_name}".`;
@@ -588,9 +798,19 @@ const cronPlugin: Plugin = async (ctx) => {
       agent_name: z.string().describe("Owner identifier of the job"),
       name: z.string().describe("Name of the job to enable"),
     },
-    async execute(args) {
+    async execute(args, toolCtx) {
       const enabled = await enableCronJob(client, args.agent_name, args.name);
       if (enabled) {
+        cronLog(client, "enabled cron job in database", {
+          agent_name: args.agent_name,
+          jobName: args.name,
+          watcherActive: activeCronJobs.has(args.agent_name),
+        });
+
+        if (activeCronJobs.has(args.agent_name)) {
+          await syncActiveCronJobs(client, args.agent_name, toolCtx.sessionID);
+        }
+
         return `Cron job "${args.name}" for agent_name "${args.agent_name}" enabled successfully.`;
       } else {
         return `Error: No job found with name "${args.name}" for agent_name "${args.agent_name}".`;
@@ -607,6 +827,8 @@ const cronPlugin: Plugin = async (ctx) => {
     async execute(args) {
       const disabled = await disableCronJob(client, args.agent_name, args.name);
       if (disabled) {
+        stopActiveCronJob(client, args.agent_name, args.name);
+        cronLog(client, "disabled cron job in database", { agent_name: args.agent_name, jobName: args.name });
         return `Cron job "${args.name}" for agent_name "${args.agent_name}" disabled successfully.`;
       } else {
         return `Error: No job found with name "${args.name}" for agent_name "${args.agent_name}".`;
@@ -626,7 +848,8 @@ const cronPlugin: Plugin = async (ctx) => {
       await startCronWatch(client, args.agent_name, sessionId);
       
       const jobs = await getEnabledJobs(client, args.agent_name);
-      return `Cron job scheduler started for agent_name "${args.agent_name}" with ${jobs.length} active job(s) using native Croner scheduling. Jobs will execute at exact scheduled times with timezone support and overlapping protection.`;
+      const activeCount = activeCronJobs.get(args.agent_name)?.size || 0;
+      return `Cron job scheduler started for agent_name "${args.agent_name}" with ${activeCount} active job(s) registered from ${jobs.length} enabled database job(s) using native Croner scheduling. Jobs will execute at exact scheduled times with timezone support and overlapping protection.`;
     },
   });
 
@@ -636,7 +859,7 @@ const cronPlugin: Plugin = async (ctx) => {
       agent_name: z.string().describe("Owner identifier to stop watching jobs for"),
     },
     async execute(args) {
-      stopCronWatch(args.agent_name);
+      stopCronWatch(client, args.agent_name);
       return `Cron job scheduler stopped for agent_name "${args.agent_name}".`;
     },
   });
@@ -677,7 +900,9 @@ const cronPlugin: Plugin = async (ctx) => {
       if (isActive) {
         const agentJobs = activeCronJobs.get(args.agent_name);
         const jobCount = agentJobs?.size || 0;
-        return `Cron job scheduler is ACTIVE for agent_name "${args.agent_name}" with ${jobCount} job(s) running.`;
+        const sessionId = activeCronSessions.get(args.agent_name) || "unknown";
+        const jobNames = agentJobs ? Array.from(agentJobs.keys()).join(", ") : "";
+        return `Cron job scheduler is ACTIVE for agent_name "${args.agent_name}" in session "${sessionId}" with ${jobCount} job(s) running.${jobNames ? ` Active jobs: ${jobNames}` : ""}`;
       } else {
         return `Cron job scheduler is NOT ACTIVE for agent_name "${args.agent_name}". Use start_watching_cron_jobs to begin monitoring jobs.`;
       }
@@ -718,7 +943,7 @@ const cronPlugin: Plugin = async (ctx) => {
     // Hook: Clean up scheduler when session ends
     hooks: {
       "session.end": async () => {
-        stopAllCronWatches();
+        stopAllCronWatches(client);
       },
     },
   };
