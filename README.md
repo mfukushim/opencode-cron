@@ -1,3 +1,5 @@
+> 
+
 # opencode-cron
 
 A cron job scheduler for OpenCode sessions that triggers messages at scheduled intervals.
@@ -6,23 +8,22 @@ A cron job scheduler for OpenCode sessions that triggers messages at scheduled i
 
 This OpenCode plugin provides a lightweight cron job system that allows sessions to schedule automated actions. Jobs are stored in a SQLite database with execution history tracking.
 
-**NOTE: Cron data is stored in `~/.config/opencode/cron.db`**
+**NOTE: Cron data is stored in `$XDG_CONFIG_HOME/opencode/cron.db`, or `~/.config/opencode/cron.db` when `XDG_CONFIG_HOME` is not set.**
 
 ## Installation
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
+  "plugins": [
     "opencode-cron"
   ]
-  ...
 }
 ```
 
 ## Usage
 
-The plugin provides eight tools for managing cron jobs:
+The plugin provides nine tools for managing cron jobs:
 
 ### Tools
 
@@ -31,9 +32,10 @@ The plugin provides eight tools for managing cron jobs:
 - **delete_cron_job** - Remove a job by name
 - **enable_cron_job** - Enable a disabled job
 - **disable_cron_job** - Disable an enabled job
-- **watch_cron_jobs** - Start the scheduler to auto-trigger jobs
-- **stop_watching_cron** - Stop the job scheduler
+- **start_watching_cron_jobs** - Start the scheduler to auto-trigger jobs
+- **stop_watching_cron_jobs** - Stop the job scheduler
 - **get_cron_history** - Get execution history for a job
+- **check_cron_jobs_watch_status** - Check scheduler status
 
 ## API
 
@@ -43,15 +45,16 @@ Create a new scheduled job.
 
 **Parameters:**
 - `name` (string, required) - Unique job identifier
+- `agent_name` (string, required) - Owner identifier used to group jobs
 - `schedule` (string, required) - 5-element cron expression (e.g., "*/5 * * * *")
 - `message` (string, required) - Message to inject when job fires
-- `enabled` (boolean, optional) - Whether job is active (default: true)
+- `timezone` (string, optional) - IANA timezone; system timezone is used when omitted
 
 ### list_cron_jobs
 
 List all cron jobs with their status, schedule, last run time, and next scheduled run.
 
-**Parameters:** None
+- `agent_name` (string, required) - Owner identifier to list jobs for
 
 **Returns:** Array of jobs with name, schedule, enabled status, last run, and next run time
 
@@ -61,6 +64,7 @@ Remove a job by name.
 
 **Parameters:**
 - `name` (string, required) - Name of the job to delete
+- `agent_name` (string, required) - Owner identifier of the job
 
 ### enable_cron_job
 
@@ -68,6 +72,7 @@ Enable a previously disabled job.
 
 **Parameters:**
 - `name` (string, required) - Name of the job to enable
+- `agent_name` (string, required) - Owner identifier of the job
 
 ### disable_cron_job
 
@@ -75,18 +80,19 @@ Disable an enabled job (pauses execution).
 
 **Parameters:**
 - `name` (string, required) - Name of the job to disable
+- `agent_name` (string, required) - Owner identifier of the job
 
-### watch_cron_jobs
+### start_watching_cron_jobs
 
 Start the scheduler to monitor and execute jobs. When a job's scheduled time arrives, its message is injected into the session.
 
-**Parameters:** None
+- `agent_name` (string, required) - Owner identifier to watch
 
-### stop_watching_cron
+### stop_watching_cron_jobs
 
 Stop the job scheduler.
 
-**Parameters:** None
+- `agent_name` (string, required) - Owner identifier to stop watching
 
 **Returns:** Confirmation that the scheduler has been stopped
 
@@ -96,9 +102,16 @@ Get execution history for a job.
 
 **Parameters:**
 - `name` (string, required) - Name of the job
+- `agent_name` (string, required) - Owner identifier of the job
 - `limit` (number, optional) - Number of recent executions to return (default: 10)
 
 **Returns:** Array of execution records with timestamp, success status, and any error message
+
+### check_cron_jobs_watch_status
+
+Check whether the scheduler is active for an owner and list its active jobs.
+
+- `agent_name` (string, required) - Owner identifier to inspect
 
 ## Cron Expression Format
 
@@ -121,18 +134,18 @@ Examples:
 
 ## Storage
 
-Cron data is persisted in a SQLite database at `~/.config/opencode/cron.db`. The database includes:
+Cron data is persisted in a SQLite database at `$XDG_CONFIG_HOME/opencode/cron.db` (falling back to `~/.config/opencode/cron.db`). The database includes:
 - Jobs table with schedule, message, and enabled status
 - Execution history table tracking success/failure
-- WAL (Write-Ahead Logging) mode for better concurrency
 
 ## Session Management
 
-When a session ends, the job scheduler is automatically stopped.
+When a watched session is deleted, its schedulers are stopped automatically. All schedulers and the database connection are cleaned up when the plugin unloads.
 
 ## Requirements
 
-- Peer dependency: `@opencode-ai/plugin` ^1.1.25
+- OpenCode v2
+- Runtime dependency: `@opencode/plugin` ^2.0.15
 
 ## License
 
