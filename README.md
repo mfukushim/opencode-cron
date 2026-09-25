@@ -1,4 +1,6 @@
-> 
+> This is a fork of https://github.com/richardanaya/opencode-cron.  
+> I have used AI to add support for OpenCode v2 (master branch) and to stabilize the operation of OpenCode v1 (v1 branch).  
+> As the code was edited primarily by AI, it has not undergone thorough verification; please keep this in mind.  
 
 # opencode-cron
 
