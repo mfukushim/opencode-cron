@@ -140,7 +140,37 @@ Cron data is persisted in a SQLite database at `$XDG_CONFIG_HOME/opencode/cron.d
 - Jobs table with schedule, message, and enabled status
 - Execution history table tracking success/failure
 
-## Session Management
+## Diagnostic logging
+
+Console logs are also written as JSON Lines to
+`$XDG_CONFIG_HOME/opencode/cron-diagnostics.jsonl`, falling back to
+`~/.config/opencode/cron-diagnostics.jsonl`. Each record includes a UTC timestamp,
+PID, and plugin `instanceId`. Execution records also include a `runId` to correlate
+message submission with completion or failure. Job message bodies are not logged.
+The file rotates at 5 MiB, retaining one previous file as `.jsonl.1`.
+File logging failures are reported to the console without stopping scheduling.
+
+- `plugin setup started` / `plugin cleanup started`: detect host reloads and shutdowns.
+  Cleanup only reports that the host invoked it; OpenCode does not supply its reason.
+  A new instance ID without cleanup can indicate abrupt termination; consult host logs.
+- `stop watch requested`: includes the owner, session and reason (`tool request` or
+  `session.deleted`). Session changes are logged when active jobs are rebuilt.
+- `scheduler heartbeat`: every 60 seconds, records active watches, job running/busy
+  state and next scheduled times. `gapMs` above 90 seconds is a warning and can help
+  identify host sleep or event-loop stalls; it does not establish the cause alone.
+- `job execution still pending`: every 60 seconds while execution is unfinished,
+  includes the current phase and elapsed time. `phase: session.prompt` identifies
+  waiting for message submission to finish. This does not cancel the request.
+- `job execution skipped because previous run is busy`: a scheduled occurrence was
+  skipped by overlap protection. `event subscription failed` or
+  `event subscription ended unexpectedly` identifies lost session-event monitoring.
+
+After loading this version, start the watcher with `start_watching_cron_jobs`.
+Watchers still require manual startup after plugin reloads. To investigate a stop,
+keep both diagnostic files and compare the instance ID, heartbeat, stop reason,
+and the last execution's start/completion records.
+
+## Session lifecycle
 
 When a watched session is deleted, its schedulers are stopped automatically. All schedulers and the database connection are cleaned up when the plugin unloads.
 

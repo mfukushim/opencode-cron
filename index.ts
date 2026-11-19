@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin";
-import { mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import * as path from "path";
 import { Database } from "bun:sqlite";
@@ -42,6 +43,21 @@ type LogLevel = "debug" | "info" | "warn" | "error";
 type LogDetails = Record<string, unknown>;
 type CronClient = Plugin.Context;
 
+const diagnostics = new WeakMap<CronClient, {
+  instanceId: string; logFile: string; startedAt: number;
+  timers: Set<ReturnType<typeof setInterval>>;
+}>();
+
+function jobSnapshot(agentName: string) {
+  return Array.from(activeCronJobs.get(agentName)?.entries() ?? []).map(([name, job]) => ({
+    name,
+    running: job.isRunning(),
+    busy: job.isBusy(),
+    stopped: job.isStopped(),
+    nextRun: job.nextRun()?.toISOString() ?? null,
+  }));
+}
+
 function writeCronLog(
   client: CronClient,
   level: LogLevel,
@@ -50,9 +66,25 @@ function writeCronLog(
 ): void {
   const details = {
     timestamp: new Date().toISOString(),
+    pid: process.pid,
+    instanceId: diagnostics.get(client)?.instanceId,
     ...extra,
   };
   console[level](`[opencode-cron] ${message}`, details);
+  const diagnostic = diagnostics.get(client);
+  if (!diagnostic) return;
+  try {
+    // Bound disk usage to the current file plus one previous file (about 10 MiB).
+    let size = 0;
+    try { size = statSync(diagnostic.logFile).size; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (size >= 5 * 1024 * 1024) renameSync(diagnostic.logFile, `${diagnostic.logFile}.1`);
+    appendFileSync(diagnostic.logFile, JSON.stringify({ level, event: message, ...details }) + "\n", { mode: 0o600 });
+  } catch (error) {
+    // Diagnostic failures must not stop scheduling or obscure the original error.
+    console.error("[opencode-cron] diagnostic file write failed", error);
+  }
 }
 
 function cronLog(client: CronClient, message: string, details?: LogDetails): void {
@@ -526,10 +558,14 @@ function createCronerJob(
   try {
     const options: {
       timezone?: string;
-      protect: boolean;
+      protect: (cron: Cron) => void;
       start: boolean;
     } = {
-      protect: true,  // Prevent overlapping runs
+      protect: (cron) => cronWarn(client, "job execution skipped because previous run is busy", {
+        agent_name: job.agent_name, jobName: job.name, sessionId,
+        currentRun: cron.currentRun()?.toISOString() ?? null,
+        nextRun: cron.nextRun()?.toISOString() ?? null,
+      }),
       start: true,    // Start immediately
     };
 
@@ -566,7 +602,10 @@ function createCronerJob(
  * Stop the cron scheduler for a specific agent_name.
  * Stops all Croner job instances.
  */
-function stopCronWatch(client: CronClient, agent_name: string): void {
+function stopCronWatch(client: CronClient, agent_name: string, reason = "tool request"): void {
+  cronLog(client, "stop watch requested", {
+    agent_name, reason, sessionId: activeCronSessions.get(agent_name), jobs: jobSnapshot(agent_name),
+  });
   const agentJobs = activeCronJobs.get(agent_name);
   if (agentJobs) {
     for (const [jobName, cronJob] of agentJobs.entries()) {
@@ -614,6 +653,16 @@ async function executeCronJob(
   job: CronJob
 ): Promise<void> {
   const executedAt = Date.now();
+  const runId = randomUUID();
+  let phase = "update last run";
+  const pendingWarning = setInterval(() => {
+    cronWarn(client, "job execution still pending", {
+      agent_name: job.agent_name, jobName: job.name, sessionId, runId,
+      phase, elapsedMs: Date.now() - executedAt,
+    });
+  }, 60_000);
+  pendingWarning.unref();
+  diagnostics.get(client)?.timers.add(pendingWarning);
   
   try {
     cronLog(client, "executing cron job", {
@@ -621,30 +670,42 @@ async function executeCronJob(
       jobName: job.name,
       sessionId,
       scheduledAt: executedAt,
+      runId,
     });
     
     // Update last run time
     await updateLastRun(client, job.agent_name, job.name, executedAt);
 
     // Inject the message into the session
-    await injectCronMessage(client, sessionId, job);
+    phase = "session.prompt";
+    await injectCronMessage(client, sessionId, job, runId);
 
     // Add history entry only after injection and wake-up succeed
+    phase = "write success history";
     await addHistoryEntry(client, job.name, executedAt, true);
     cronLog(client, "cron job executed successfully", {
       agent_name: job.agent_name,
       jobName: job.name,
       sessionId,
+      runId, elapsedMs: Date.now() - executedAt,
     });
     
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    await addHistoryEntry(client, job.name, executedAt, false, errorMessage);
     cronError(client, "failed to execute cron job", error, {
       agent_name: job.agent_name,
       jobName: job.name,
       sessionId,
+      runId, phase, elapsedMs: Date.now() - executedAt,
     });
+    try {
+      await addHistoryEntry(client, job.name, executedAt, false, errorMessage);
+    } catch (historyError) {
+      cronError(client, "failed to record execution failure", historyError, { runId, jobName: job.name });
+    }
+  } finally {
+    clearInterval(pendingWarning);
+    diagnostics.get(client)?.timers.delete(pendingWarning);
   }
 }
 
@@ -654,7 +715,8 @@ async function executeCronJob(
 async function injectCronMessage(
   client: CronClient,
   sessionId: string,
-  job: CronJob
+  job: CronJob,
+  runId: string
 ): Promise<void> {
   const timestamp = new Date().toISOString();
   
@@ -667,6 +729,7 @@ ${job.message}`;
       agent_name: job.agent_name,
       jobName: job.name,
       sessionId,
+      runId,
     });
     await client.session.prompt({
       sessionID: sessionId,
@@ -682,12 +745,14 @@ ${job.message}`;
       agent_name: job.agent_name,
       jobName: job.name,
       sessionId,
+      runId,
     });
   } catch (error) {
     cronError(client, "failed to inject cron message", error, {
       agent_name: job.agent_name,
       jobName: job.name,
       sessionId,
+      runId,
     });
     throw error;
   }
@@ -746,6 +811,13 @@ const toolContent = (content: string) => ({ content });
 export default Plugin.define({
   id: "opencode-cron",
   async setup(ctx) {
+    const configRoot = process.env.XDG_CONFIG_HOME ?? path.join(homedir(), ".config");
+    const logFile = path.join(configRoot, "opencode", "cron-diagnostics.jsonl");
+    diagnostics.set(ctx, { instanceId: randomUUID(), logFile, startedAt: Date.now(), timers: new Set() });
+    try { mkdirSync(path.dirname(logFile), { recursive: true }); } catch (error) {
+      console.error("[opencode-cron] diagnostic directory creation failed", error);
+    }
+    cronLog(ctx, "plugin setup started", { cwd: process.cwd(), logFile, watchRestore: "manual" });
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "create_cron_job",
@@ -920,6 +992,10 @@ export default Plugin.define({
         input: agentInput,
         async execute(input) {
           const args = input as AgentArgs;
+          cronLog(ctx, "watch status checked", {
+            agent_name: args.agent_name, active: isCronWatchActive(args.agent_name),
+            sessionId: activeCronSessions.get(args.agent_name), jobs: jobSnapshot(args.agent_name),
+          });
           if (!isCronWatchActive(args.agent_name)) {
             return toolContent(`Cron scheduler is NOT ACTIVE for agent_name "${args.agent_name}".`);
           }
@@ -937,21 +1013,44 @@ export default Plugin.define({
         for await (const event of ctx.event.subscribe({ signal: eventController.signal })) {
           if (event.type !== "session.deleted") continue;
           for (const [agentName, sessionId] of Array.from(activeCronSessions.entries())) {
-            if (sessionId === event.data.sessionID) stopCronWatch(ctx, agentName);
+            if (sessionId === event.data.sessionID) stopCronWatch(ctx, agentName, "session.deleted");
           }
         }
+        if (!eventController.signal.aborted) cronWarn(ctx, "event subscription ended unexpectedly");
       } catch (error) {
         if (!eventController.signal.aborted) cronError(ctx, "event subscription failed", error);
       }
     })();
 
+    let lastHeartbeat = Date.now();
+    const heartbeat = setInterval(() => {
+      const now = Date.now();
+      const gapMs = now - lastHeartbeat;
+      lastHeartbeat = now;
+      writeCronLog(ctx, gapMs > 90_000 ? "warn" : "info", "scheduler heartbeat", {
+        gapMs, uptimeMs: now - diagnostics.get(ctx)!.startedAt,
+        watches: Array.from(activeCronJobs.keys()).map((agent_name) => ({
+          agent_name, sessionId: activeCronSessions.get(agent_name), jobs: jobSnapshot(agent_name),
+        })),
+      });
+    }, 60_000);
+    heartbeat.unref();
+    diagnostics.get(ctx)!.timers.add(heartbeat);
+    cronLog(ctx, "plugin setup completed");
+
     return async () => {
+      cronLog(ctx, "plugin cleanup started", {
+        reason: "host invoked cleanup", agents: Array.from(activeCronJobs.keys()),
+      });
+      for (const timer of diagnostics.get(ctx)?.timers ?? []) clearInterval(timer);
+      diagnostics.get(ctx)?.timers.clear();
       eventController.abort();
       await eventLoop;
       stopAllCronWatches(ctx);
       db?.close(true);
       db = null;
       dbFile = null;
+      cronLog(ctx, "plugin cleanup completed");
     };
   },
 });
