@@ -313,33 +313,33 @@ var f = class n {
     return this.getDate(false).getTime();
   }
 };
-function N(n2) {
-  if (n2 === undefined && (n2 = {}), delete n2.name, n2.legacyMode = n2.legacyMode === undefined ? true : n2.legacyMode, n2.paused = n2.paused === undefined ? false : n2.paused, n2.maxRuns = n2.maxRuns === undefined ? 1 / 0 : n2.maxRuns, n2.catch = n2.catch === undefined ? false : n2.catch, n2.interval = n2.interval === undefined ? 0 : parseInt(n2.interval.toString(), 10), n2.utcOffset = n2.utcOffset === undefined ? undefined : parseInt(n2.utcOffset.toString(), 10), n2.unref = n2.unref === undefined ? false : n2.unref, n2.startAt && (n2.startAt = new f(n2.startAt, n2.timezone)), n2.stopAt && (n2.stopAt = new f(n2.stopAt, n2.timezone)), n2.interval !== null) {
-    if (isNaN(n2.interval))
+function N(n) {
+  if (n === undefined && (n = {}), delete n.name, n.legacyMode = n.legacyMode === undefined ? true : n.legacyMode, n.paused = n.paused === undefined ? false : n.paused, n.maxRuns = n.maxRuns === undefined ? 1 / 0 : n.maxRuns, n.catch = n.catch === undefined ? false : n.catch, n.interval = n.interval === undefined ? 0 : parseInt(n.interval.toString(), 10), n.utcOffset = n.utcOffset === undefined ? undefined : parseInt(n.utcOffset.toString(), 10), n.unref = n.unref === undefined ? false : n.unref, n.startAt && (n.startAt = new f(n.startAt, n.timezone)), n.stopAt && (n.stopAt = new f(n.stopAt, n.timezone)), n.interval !== null) {
+    if (isNaN(n.interval))
       throw new Error("CronOptions: Supplied value for interval is not a number");
-    if (n2.interval < 0)
+    if (n.interval < 0)
       throw new Error("CronOptions: Supplied value for interval can not be negative");
   }
-  if (n2.utcOffset !== undefined) {
-    if (isNaN(n2.utcOffset))
+  if (n.utcOffset !== undefined) {
+    if (isNaN(n.utcOffset))
       throw new Error("CronOptions: Invalid value passed for utcOffset, should be number representing minutes offset from UTC.");
-    if (n2.utcOffset < -870 || n2.utcOffset > 870)
+    if (n.utcOffset < -870 || n.utcOffset > 870)
       throw new Error("CronOptions: utcOffset out of bounds.");
-    if (n2.utcOffset !== undefined && n2.timezone)
+    if (n.utcOffset !== undefined && n.timezone)
       throw new Error("CronOptions: Combining 'utcOffset' with 'timezone' is not allowed.");
   }
-  if (n2.unref !== true && n2.unref !== false)
+  if (n.unref !== true && n.unref !== false)
     throw new Error("CronOptions: Unref should be either true, false or undefined(false).");
-  return n2;
+  return n;
 }
-function g(n2) {
-  return Object.prototype.toString.call(n2) === "[object Function]" || typeof n2 == "function" || n2 instanceof Function;
+function g(n) {
+  return Object.prototype.toString.call(n) === "[object Function]" || typeof n == "function" || n instanceof Function;
 }
-function S(n2) {
-  return g(n2);
+function S(n) {
+  return g(n);
 }
-function P(n2) {
-  typeof Deno < "u" && typeof Deno.unrefTimer < "u" ? Deno.unrefTimer(n2) : n2 && typeof n2.unref < "u" && n2.unref();
+function P(n) {
+  typeof Deno < "u" && typeof Deno.unrefTimer < "u" ? Deno.unrefTimer(n) : n && typeof n.unref < "u" && n.unref();
 }
 var _ = 30 * 1000;
 var y = [];
@@ -570,6 +570,14 @@ async function getDatabase(client) {
     db.exec(`
       CREATE INDEX IF NOT EXISTS idx_cron_history_executed_at ON cron_history(executed_at DESC)
     `);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS cron_watches (
+        scope TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        PRIMARY KEY (scope, owner)
+      )
+    `);
   }
   return db;
 }
@@ -728,6 +736,7 @@ async function startCronWatch(client, agent_name, sessionId) {
   const agentJobs = new Map;
   activeCronJobs.set(agent_name, agentJobs);
   activeCronSessions.set(agent_name, sessionId);
+  updateSavedWatchSession(client, agent_name, sessionId);
   const jobs = await getEnabledJobs(client, agent_name);
   for (const job of jobs) {
     try {
@@ -762,6 +771,7 @@ async function syncActiveCronJobs(client, agent_name, sessionId) {
     agentJobs.clear();
   }
   activeCronSessions.set(agent_name, sessionId);
+  updateSavedWatchSession(client, agent_name, sessionId);
   const enabledJobs = await getEnabledJobs(client, agent_name);
   const enabledJobNames = new Set(enabledJobs.map((job) => job.name));
   let created = 0;
@@ -839,6 +849,7 @@ function createCronerJob(client, sessionId, job) {
   }
 }
 function stopCronWatch(client, agent_name, reason = "tool request") {
+  db?.query("DELETE FROM cron_watches WHERE scope = ? AND owner = ?").run(watchScope(client), agent_name);
   cronLog(client, "stop watch requested", {
     agent_name,
     reason,
@@ -967,6 +978,12 @@ ${job.message}`;
     throw error;
   }
 }
+function watchScope(client) {
+  return JSON.stringify([client.location?.directory ?? process.cwd(), client.location?.workspaceID ?? null]);
+}
+function updateSavedWatchSession(client, owner, sessionId) {
+  db?.query("UPDATE cron_watches SET session_id = ? WHERE scope = ? AND owner = ?").run(sessionId, watchScope(client), owner);
+}
 var agentNameProperty = {
   type: "string",
   minLength: 1,
@@ -1001,7 +1018,7 @@ var opencode_cron_default = Plugin.define({
     } catch (error) {
       console.error("[opencode-cron] diagnostic directory creation failed", error);
     }
-    cronLog(ctx, "plugin setup started", { cwd: process.cwd(), logFile, watchRestore: "manual" });
+    cronLog(ctx, "plugin setup started", { cwd: process.cwd(), logFile, watchRestore: "opt-in" });
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "create_cron_job",
@@ -1125,14 +1142,27 @@ ${list}`);
       });
       editor.add({
         name: "start_watching_cron_jobs",
-        description: "Start exact-time scheduling for all enabled cron jobs belonging to an owner.",
-        input: agentInput,
+        description: "Start exact-time scheduling for an owner. Set auto_resume to persist the watch across OpenCode restarts.",
+        input: {
+          ...agentInput,
+          properties: {
+            agent_name: agentNameProperty,
+            auto_resume: { type: "boolean", description: "Restore this watch and its session after restart. Omit to keep the current setting (initially false)." }
+          }
+        },
         async execute(input, toolCtx) {
           const args = input;
+          const database = await getDatabase(ctx);
+          if (args.auto_resume === true) {
+            database.query("INSERT OR REPLACE INTO cron_watches (scope, owner, session_id) VALUES (?, ?, ?)").run(watchScope(ctx), args.agent_name, toolCtx.sessionID);
+          } else if (args.auto_resume === false) {
+            database.query("DELETE FROM cron_watches WHERE scope = ? AND owner = ?").run(watchScope(ctx), args.agent_name);
+          }
           await startCronWatch(ctx, args.agent_name, toolCtx.sessionID);
           const jobs = await getEnabledJobs(ctx, args.agent_name);
           const activeCount = activeCronJobs.get(args.agent_name)?.size ?? 0;
-          return toolContent(`Cron scheduler started for agent_name "${args.agent_name}" with ${activeCount} active job(s) from ${jobs.length} enabled job(s).`);
+          const autoResume = !!database.query("SELECT 1 FROM cron_watches WHERE scope = ? AND owner = ?").get(watchScope(ctx), args.agent_name);
+          return toolContent(`Cron scheduler started for agent_name "${args.agent_name}" with ${activeCount} active job(s) from ${jobs.length} enabled job(s). Auto-resume: ${autoResume ? "enabled" : "disabled"}.`);
         }
       });
       editor.add({
@@ -1141,6 +1171,7 @@ ${list}`);
         input: agentInput,
         async execute(input) {
           const args = input;
+          await getDatabase(ctx);
           stopCronWatch(ctx, args.agent_name);
           return toolContent(`Cron scheduler stopped for agent_name "${args.agent_name}".`);
         }
@@ -1213,6 +1244,16 @@ ${list}`);
           cronError(ctx, "event subscription failed", error);
       }
     })();
+    const database = await getDatabase(ctx);
+    const savedWatches = database.query("SELECT owner, session_id FROM cron_watches WHERE scope = ?").all(watchScope(ctx));
+    for (const watch of savedWatches) {
+      try {
+        await startCronWatch(ctx, watch.owner, watch.session_id);
+        cronLog(ctx, "watch restored", { agent_name: watch.owner, sessionId: watch.session_id });
+      } catch (error) {
+        cronError(ctx, "failed to restore watch", error, { agent_name: watch.owner, sessionId: watch.session_id });
+      }
+    }
     let lastHeartbeat = Date.now();
     const heartbeat = setInterval(() => {
       const now = Date.now();

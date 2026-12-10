@@ -184,6 +184,14 @@ async function getDatabase(client: CronClient): Promise<Database> {
     db.exec(`
       CREATE INDEX IF NOT EXISTS idx_cron_history_executed_at ON cron_history(executed_at DESC)
     `);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS cron_watches (
+        scope TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        PRIMARY KEY (scope, owner)
+      )
+    `);
   }
   return db;
 }
@@ -446,6 +454,7 @@ async function startCronWatch(
   activeCronSessions.set(agent_name, sessionId);
 
   // Get all enabled jobs for this agent_name
+  updateSavedWatchSession(client, agent_name, sessionId);
   const jobs = await getEnabledJobs(client, agent_name);
   
   for (const job of jobs) {
@@ -492,6 +501,7 @@ async function syncActiveCronJobs(
     agentJobs.clear();
   }
   activeCronSessions.set(agent_name, sessionId);
+  updateSavedWatchSession(client, agent_name, sessionId);
 
   const enabledJobs = await getEnabledJobs(client, agent_name);
   const enabledJobNames = new Set(enabledJobs.map((job) => job.name));
@@ -603,6 +613,7 @@ function createCronerJob(
  * Stops all Croner job instances.
  */
 function stopCronWatch(client: CronClient, agent_name: string, reason = "tool request"): void {
+  db?.query("DELETE FROM cron_watches WHERE scope = ? AND owner = ?").run(watchScope(client), agent_name);
   cronLog(client, "stop watch requested", {
     agent_name, reason, sessionId: activeCronSessions.get(agent_name), jobs: jobSnapshot(agent_name),
   });
@@ -766,6 +777,19 @@ interface AgentArgs {
   agent_name: string;
 }
 
+interface WatchArgs extends AgentArgs {
+  auto_resume?: boolean;
+}
+
+function watchScope(client: CronClient): string {
+  return JSON.stringify([client.location?.directory ?? process.cwd(), client.location?.workspaceID ?? null]);
+}
+
+function updateSavedWatchSession(client: CronClient, owner: string, sessionId: string): void {
+  db?.query("UPDATE cron_watches SET session_id = ? WHERE scope = ? AND owner = ?")
+    .run(sessionId, watchScope(client), owner);
+}
+
 interface JobArgs extends AgentArgs {
   name: string;
 }
@@ -817,7 +841,7 @@ export default Plugin.define({
     try { mkdirSync(path.dirname(logFile), { recursive: true }); } catch (error) {
       console.error("[opencode-cron] diagnostic directory creation failed", error);
     }
-    cronLog(ctx, "plugin setup started", { cwd: process.cwd(), logFile, watchRestore: "manual" });
+    cronLog(ctx, "plugin setup started", { cwd: process.cwd(), logFile, watchRestore: "opt-in" });
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "create_cron_job",
@@ -938,14 +962,28 @@ export default Plugin.define({
 
       editor.add({
         name: "start_watching_cron_jobs",
-        description: "Start exact-time scheduling for all enabled cron jobs belonging to an owner.",
-        input: agentInput,
+        description: "Start exact-time scheduling for an owner. Set auto_resume to persist the watch across OpenCode restarts.",
+        input: {
+          ...agentInput,
+          properties: {
+            agent_name: agentNameProperty,
+            auto_resume: { type: "boolean", description: "Restore this watch and its session after restart. Omit to keep the current setting (initially false)." },
+          },
+        },
         async execute(input, toolCtx) {
-          const args = input as AgentArgs;
+          const args = input as WatchArgs;
+          const database = await getDatabase(ctx);
+          if (args.auto_resume === true) {
+            database.query("INSERT OR REPLACE INTO cron_watches (scope, owner, session_id) VALUES (?, ?, ?)")
+              .run(watchScope(ctx), args.agent_name, toolCtx.sessionID);
+          } else if (args.auto_resume === false) {
+            database.query("DELETE FROM cron_watches WHERE scope = ? AND owner = ?").run(watchScope(ctx), args.agent_name);
+          }
           await startCronWatch(ctx, args.agent_name, toolCtx.sessionID);
           const jobs = await getEnabledJobs(ctx, args.agent_name);
           const activeCount = activeCronJobs.get(args.agent_name)?.size ?? 0;
-          return toolContent(`Cron scheduler started for agent_name "${args.agent_name}" with ${activeCount} active job(s) from ${jobs.length} enabled job(s).`);
+          const autoResume = !!database.query("SELECT 1 FROM cron_watches WHERE scope = ? AND owner = ?").get(watchScope(ctx), args.agent_name);
+          return toolContent(`Cron scheduler started for agent_name "${args.agent_name}" with ${activeCount} active job(s) from ${jobs.length} enabled job(s). Auto-resume: ${autoResume ? "enabled" : "disabled"}.`);
         },
       });
 
@@ -955,6 +993,7 @@ export default Plugin.define({
         input: agentInput,
         async execute(input) {
           const args = input as AgentArgs;
+          await getDatabase(ctx);
           stopCronWatch(ctx, args.agent_name);
           return toolContent(`Cron scheduler stopped for agent_name "${args.agent_name}".`);
         },
@@ -1021,6 +1060,18 @@ export default Plugin.define({
         if (!eventController.signal.aborted) cronError(ctx, "event subscription failed", error);
       }
     })();
+
+    const database = await getDatabase(ctx);
+    const savedWatches = database.query("SELECT owner, session_id FROM cron_watches WHERE scope = ?")
+      .all(watchScope(ctx)) as { owner: string; session_id: string }[];
+    for (const watch of savedWatches) {
+      try {
+        await startCronWatch(ctx, watch.owner, watch.session_id);
+        cronLog(ctx, "watch restored", { agent_name: watch.owner, sessionId: watch.session_id });
+      } catch (error) {
+        cronError(ctx, "failed to restore watch", error, { agent_name: watch.owner, sessionId: watch.session_id });
+      }
+    }
 
     let lastHeartbeat = Date.now();
     const heartbeat = setInterval(() => {
