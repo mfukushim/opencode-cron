@@ -89,6 +89,23 @@ Disable an enabled job (pauses execution).
 Start the scheduler to monitor and execute jobs. When a job's scheduled time arrives, its message is injected into the session.
 
 - `agent_name` (string, required) - Owner identifier to watch
+- `auto_resume` (boolean, optional) - Persist this watch and restore it after OpenCode
+  restarts or the plugin reloads. Initially `false`; omitting it preserves the current
+  setting. Pass `false` explicitly to disable automatic restoration while keeping
+  the current watcher running.
+
+For automatic restart recovery, call `start_watching_cron_jobs` once with:
+
+```json
+{ "agent_name": "my-agent", "auto_resume": true }
+```
+
+The owner and latest destination session are saved in `cron.db`. On startup, the
+plugin restores opted-in watches for the same OpenCode directory and workspace,
+using that session and the currently enabled jobs. The session must still exist.
+Only future scheduled occurrences run; missed occurrences during downtime are not
+replayed. OpenCode must load the plugin for the original directory/workspace before
+monitoring can resume. This does not start OpenCode itself.
 
 ### stop_watching_cron_jobs
 
@@ -97,6 +114,8 @@ Stop the job scheduler.
 - `agent_name` (string, required) - Owner identifier to stop watching
 
 **Returns:** Confirmation that the scheduler has been stopped
+
+Stopping also removes the saved auto-resume registration for this owner.
 
 ### get_cron_history
 
@@ -139,6 +158,7 @@ Examples:
 Cron data is persisted in a SQLite database at `$XDG_CONFIG_HOME/opencode/cron.db` (falling back to `~/.config/opencode/cron.db`). The database includes:
 - Jobs table with schedule, message, and enabled status
 - Execution history table tracking success/failure
+- Watch registrations for owners that opt into automatic restart recovery
 
 ## Diagnostic logging
 
@@ -165,14 +185,18 @@ File logging failures are reported to the console without stopping scheduling.
   skipped by overlap protection. `event subscription failed` or
   `event subscription ended unexpectedly` identifies lost session-event monitoring.
 
-After loading this version, start the watcher with `start_watching_cron_jobs`.
-Watchers still require manual startup after plugin reloads. To investigate a stop,
+After loading this version, start the watcher with `start_watching_cron_jobs` and
+`auto_resume: true` to enable restoration after plugin reloads. Existing watches
+require this one-time opt-in. To investigate a stop,
 keep both diagnostic files and compare the instance ID, heartbeat, stop reason,
 and the last execution's start/completion records.
 
 ## Session lifecycle
 
-When a watched session is deleted, its schedulers are stopped automatically. All schedulers and the database connection are cleaned up when the plugin unloads.
+When a watched session is deleted, its schedulers are stopped automatically and its
+auto-resume registration is removed. All schedulers and the database connection
+are cleaned up when the plugin unloads, retaining opted-in registrations for the
+next startup.
 
 ## Requirements
 
